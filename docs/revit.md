@@ -220,6 +220,9 @@ rather than opening a second server.
 | Desktop | WASD, drag to look, `F` fly, `Q`/`E` down/up, `R` respawn, `C` colliders |
 | Both | **‹ Library** in the top bar returns to the model list (it ends the XR session first) |
 
+A one-page version of this table with the controllers drawn on it:
+[`quest3-controls.png`](quest3-controls.png) (the editable source is `quest3-controls.html`).
+
 ## Seeing the colliders
 
 Walkthrough problems are invisible without this: the collision world is derived, not rendered, so

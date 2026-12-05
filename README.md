@@ -25,8 +25,9 @@ same homepage, so the list is the same whichever door you came through.
   in the headset.
 - **Walls are solid and doorways are passable.** Collision is analytic — a few hundred 2D tests
   behind a spatial hash — not a sweep against hundreds of thousands of triangles.
-- **Walk, climb stairs, snap-turn, fly.** Left stick walks, right stick snap-turns, right grip
-  toggles fly, either trigger is 3× speed, left grip draws the collision world.
+- **Walk, climb stairs, snap-turn, fly.** Left stick walks, right stick snap-turns and climbs in
+  fly, right grip toggles fly, left grip draws the collision world, and either trigger held is 3×
+  speed — both together, 6×. Full list: [Controls](#controls).
 - **One library.** Revit models and IngeTrazo models appear side by side, newest first.
 - **No certificate prompt on the one-click path.** `adb reverse` puts the server on the headset's
   own `localhost`, which browsers treat as a secure origin, so WebXR works with no certificate.
@@ -86,6 +87,32 @@ or add a **Model Library** shortcut to the desktop and Start menu:
 
 The folder is a slug of the document name, so re-exporting replaces the entry. Details, routes and
 the metadata schema: [docs/library-format.md](docs/library-format.md).
+
+## Controls
+
+![Quest 3 controller map](docs/quest3-controls.png)
+
+Everything you need sits under a thumb or an index finger — the face buttons are deliberately
+unbound, so nothing you touch by accident moves you or changes the mode.
+
+| Control | What it does |
+|---|---|
+| Left stick | walk: forward / back, strafe |
+| Right stick ← → | snap turn 30° per push, in the direction you push — let the stick spring back before the next step |
+| Right stick ↑ ↓ | climb / descend, in fly mode only |
+| Right grip | toggle walk ⇄ fly |
+| Left grip | show the collision world (translucent boxes over every collider) |
+| Either trigger, held | fast navigation: 3× movement speed — walking, flying and climbing |
+| Both triggers, held | double boost: 6× — twice the single-trigger boost |
+| A / B, X / Y, menu | nothing, by design |
+
+Boost multiplies travel and climb alike, 1.65 m/s → 4.95 → 9.9, but never the snap turn: that stays
+one 30° step so fast navigation cannot spin you by accident. Desktop preview of the same scene is
+WASD, drag to look, `F` fly, `Q`/`E` down/up, `R` respawn, `C` colliders.
+
+A printable one-pager of the same map: [docs/quest3-controls.html](docs/quest3-controls.html)
+(renders offline, re-screenshot it after editing). The Revit manual's control table is at
+[docs/revit.md](docs/revit.md#controls).
 
 ## Documentation
 
