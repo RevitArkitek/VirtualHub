@@ -602,8 +602,16 @@ async function load() {
   // fit the single shadow map to the model, then freeze it
   const box = new THREE.Box3().setFromObject(model);
   if (!box.isEmpty()) {
+    const extent = box.getSize(new THREE.Vector3());
+    // Far plane from the model, not a fixed 400 m. 400 is right for a building and wrong for a
+    // site: an 8 km city lost everything past the first bay, so the view from the shore was open
+    // water with the skyline clipped away. 1.5 diagonals keeps the whole model in the frustum
+    // from any corner. Near stays at 5 cm for hands and door frames; at 24-bit depth the
+    // centimetres still resolve a few hundred metres out, which is where a city is looked at.
+    app.camera.far = Math.max(400, extent.length() * 1.5);
+    app.camera.updateProjectionMatrix();
     const c = box.getCenter(new THREE.Vector3());
-    const size = Math.min(box.getSize(new THREE.Vector3()).length(), 80);
+    const size = Math.min(extent.length(), 80);
     sun.position.copy(c).add(new THREE.Vector3(size * 0.4, size * 0.75, size * 0.35));
     sun.target.position.copy(c);
     sun.target.updateMatrixWorld();

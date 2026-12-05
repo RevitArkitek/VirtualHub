@@ -360,6 +360,33 @@ check("a group with an int layer reads as text", vr._layer_of(numerical) == "209
 check("a group on an int layer is not an opening",
       vr._collect_group_openings(_Scene([numerical]), vr.OPENING_HINTS) == ([], {}))
 
+print("20. a site's sea bed is not where you stand: spawn on the street instead")
+# What a city export looks like: a 2 km site plate 100 m down, a sea surface
+# over it, and the streets 6 m up. The lowest floor is the sea bed, and standing
+# there puts the camera under the water plane — the whole view is the sea.
+site = [floor(-1000, -1000, 1000, 1000, -100),          # site plate / sea bed
+        floor(-1200, -1200, 1200, 1200, 0),             # sea surface
+        floor(0, 0, 200, 12, 6),                        # a street, 12 m wide
+        wall((0, 0), (200, 0), 6, 12),
+        wall((200, 0), (200, 12), 6, 12),
+        wall((200, 12), (0, 12), 6, 12),
+        wall((0, 12), (0, 0), 6, 12)]
+m = vr.build_manifest(site)
+check("spawn is on the street level, not the sea bed",
+      abs(m["spawn"][1] - (6 + 1.6)) < 0.5, m["spawn"])
+check("and inside the street", 0 <= m["spawn"][0] <= 200 and -12 <= m["spawn"][2] <= 0,
+      m["spawn"])   # the viewer is Y-up: an IngeTrazo +Y runs along −Z
+
+print("21. a building keeps the old rule: its lowest floor is its ground floor")
+# Under the same shape at 100 m there is no sea to stand under, so the base
+# floor is still the right answer and a building's usual spawn does not move.
+small = [floor(-50, -50, 50, 50, 0),
+         floor(0, 0, 20, 20, 3),
+         wall((0, 0), (20, 0), 3, 9), wall((20, 0), (20, 20), 3, 9),
+         wall((20, 20), (0, 20), 3, 9), wall((0, 20), (0, 0), 3, 9)]
+m = vr.build_manifest(small)
+check("spawn stays on the base floor", abs(m["spawn"][1] - 1.6) < 0.5, m["spawn"])
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} — {', '.join(fails)}")

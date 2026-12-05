@@ -54,6 +54,8 @@ FLOOR_TOL = 0.06          # m — a hole within this of the face's bottom reache
 FLAT = 0.985              # n.z above this is a horizontal face
 UPRIGHT = 0.85            # n.z below this is a vertical face
 STEP_DROP = 0.47          # m — a slab edge this close to a floor below is a step
+SPAWN_SITE_SPAN = 1000.0  # m — a model this wide is a site (city, campus), not a building
+SPAWN_OPEN_ROOM = 80.0    # m — nothing built within this of the base floor: an apron, a sea bed
 OPENING_CLASSES = ("IfcDoor", "IfcWindow")
 # Layer names that mean "this is a way through", matched case-insensitively
 # as a substring, so Puertas / Ventanas / Doors-1 all count.
@@ -84,15 +86,19 @@ def www_dir() -> Path:
     env = os.environ.get("INGETRAZO_VR_WWW")
     if env:
         return Path(env)
-    # In the repository the web app is ../../web from plugins/ingetrazo; when installed it is copied
-    # to %APPDATA%\ingetrazo\ingetrazo_vr_www, which is the runtime name this keeps for old installs.
+    # Three layouts, nearest first: installed from the extension catalog, the web app ships inside
+    # the package as www/ beside this module; in the repository it is ../../web from
+    # plugins/ingetrazo; a hand install copies it to %APPDATA%\ingetrazo\ingetrazo_vr_www, the
+    # runtime name kept for old installs.
+    package_www = Path(__file__).resolve().parent / "www"
     repo_web = Path(__file__).resolve().parents[2] / "web"
-    for cand in (repo_web,
+    for cand in (package_www,
+                 repo_web,
                  data_dir() / "www",
                  _home() / "ingetrazo" / "ingetrazo_vr_www"):
         if (cand / "index.html").is_file():
             return cand
-    return data_dir() / "www"
+    return package_www
 
 
 # ---------------------------------------------------------------------------
@@ -676,26 +682,13 @@ def _facing(x, z, segs):
     return best[1], best[2]
 
 
-def _spawn(surfaces, segments, eye_height):
-    """Stand where there is the most room: the point on the largest floors
-    with the greatest clearance from any wall, looking toward the model.
-
-    Picking a floor's centre instead put the camera inside a column on the
-    first real model tried.
-    """
-    if not surfaces:
-        return [0.0, eye_height, 0.0], [0.0, 0.0, -1.0], 0.0
-
+def _spawn_spot(candidates, segments, eye_height):
+    """The roomiest sampled point on a set of floors, and the floor it sits on."""
     def area(s):
         return (s["maxX"] - s["minX"]) * (s["maxZ"] - s["minZ"])
 
-    # Start on the model's lowest level, not the roomiest surface anywhere: the
-    # top of an arch beams has more open air around it than the ground does.
-    base = min(s["y"] for s in surfaces)
-    floor_band = [s for s in surfaces if s["y"] <= base + 2.0] or surfaces
-
     best = None
-    for s in sorted(floor_band, key=lambda s: -area(s))[:8]:
+    for s in sorted(candidates, key=lambda s: -area(s))[:8]:
         y = s["y"]
         band = [t for t in segments
                 if t["y0"] < y + eye_height and t["y1"] > y + 0.1
@@ -715,17 +708,63 @@ def _spawn(surfaces, segments, eye_height):
                 if best is None or c > best[0] + 0.05 or (
                         abs(c - best[0]) <= 0.05 and area(s) > area(best[3])):
                     best = (c, x, z, s)
+    return best
+
+
+def _spawn(surfaces, segments, eye_height):
+    """Stand where there is the most room: the point on the largest floors
+    with the greatest clearance from any wall, looking toward the model.
+
+    Picking a floor's centre instead put the camera inside a column on the
+    first real model tried.
+
+    A site is not a building. On a model kilometres across — a city, a master
+    plan — the lowest surface is the ground the model was drawn on: a sea bed,
+    a site plate, an apron. Standing there put the camera 120 m under the
+    water plane of a real city export, and the whole view was the sea. So when
+    a site's base level has nothing built within ``SPAWN_OPEN_ROOM`` of it,
+    start on the model's main floor instead — the level carrying the most
+    floor area, which on a city is the street grid.
+    """
+    if not surfaces:
+        return [0.0, eye_height, 0.0], [0.0, 0.0, -1.0], 0.0
+
+    def area(s):
+        return (s["maxX"] - s["minX"]) * (s["maxZ"] - s["minZ"])
+
+    # Start on the model's lowest level, not the roomiest surface anywhere: the
+    # top of an arch beams has more open air around it than the ground does.
+    base = min(s["y"] for s in surfaces)
+    floor_band = [s for s in surfaces if s["y"] <= base + 2.0] or surfaces
+
+    best = _spawn_spot(floor_band, segments, eye_height)
+
+    span_x = max(s["maxX"] for s in surfaces) - min(s["minX"] for s in surfaces)
+    span_z = max(s["maxZ"] for s in surfaces) - min(s["minZ"] for s in surfaces)
+    site = max(span_x, span_z) >= SPAWN_SITE_SPAN
+    if best is not None and site and best[0] > SPAWN_OPEN_ROOM:
+        levels = {}
+        for s in surfaces:
+            k = round(s["y"], 3)
+            levels[k] = levels.get(k, 0.0) + area(s)
+        for y in sorted(levels, key=lambda k: -levels[k])[:5]:
+            cand = _spawn_spot([s for s in surfaces if y - 0.01 <= s["y"] <= y + 2.0],
+                               segments, eye_height)
+            if cand is not None and 0.0 < cand[0] <= SPAWN_OPEN_ROOM:
+                best = cand
+                break
+
     if best is None:
         big = max(surfaces, key=area)
         return ([big["minX"], big["y"] + eye_height, big["minZ"]],
                 [0.0, 0.0, -1.0], 0.0)
 
     c, cx, cz, s = best
-    xs = [o["minX"] for o in surfaces] + [o["maxX"] for o in surfaces]
-    zs = [o["minZ"] for o in surfaces] + [o["maxZ"] for o in surfaces]
     if c < 0.6:
         # Nowhere roomy to stand on the model's own base — a monument, a kerb,
         # a plinth. Stand in front of it on the same level, looking in.
+        xs = [o["minX"] for o in surfaces] + [o["maxX"] for o in surfaces]
+        zs = [o["minZ"] for o in surfaces] + [o["maxZ"] for o in surfaces]
         cx, cz, s = (min(xs) + max(xs)) / 2, min(zs) - 2.0, {"y": base}
     fx, fz = _facing(cx, cz, [t for t in segments
                               if t["y0"] < s["y"] + eye_height
