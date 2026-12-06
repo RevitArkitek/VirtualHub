@@ -5,6 +5,42 @@ import { buildColliderView } from './colliderview.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /**
+ * Reverse a geometry's triangle winding, in place.
+ *
+ * A mirrored instance carries its flip in the node's matrix, and three.js compensates for that
+ * by flipping `frontFace` at draw time. Once the matrix is baked into the vertices that
+ * compensation is gone, so the winding has to be baked too — otherwise those triangles are
+ * back-facing, and a double-sided material then shades them with the normal pointing the wrong
+ * way: the same material, flat and washed out next to its unmirrored neighbour.
+ */
+function flipWinding(geo) {
+  const idx = geo.index;
+  if (idx) {
+    const a = idx.array;
+    for (let i = 0; i < a.length; i += 3) {
+      const t = a[i + 1]; a[i + 1] = a[i + 2]; a[i + 2] = t;
+    }
+    idx.needsUpdate = true;
+  } else {
+    for (const attr of Object.values(geo.attributes)) {
+      const size = attr.itemSize;
+      const read = [attr.getX, attr.getY, attr.getZ, attr.getW];
+      const write = [attr.setX, attr.setY, attr.setZ, attr.setW];
+      for (let v = 0; v < attr.count; v += 3) {
+        for (let k = 0; k < size; k++) {
+          const t = read[k].call(attr, v + 1);
+          write[k].call(attr, v + 1, read[k].call(attr, v + 2));
+          write[k].call(attr, v + 2, t);
+        }
+      }
+      attr.needsUpdate = true;
+    }
+  }
+  geo.boundingSphere = null;
+  geo.boundingBox = null;
+}
+
+/**
  * Collapse a glTF's node graph into a few merged meshes.
  *
  * IngeTrazo writes a node per group and per instance, so one real site arrived
@@ -35,6 +71,9 @@ function collapseMeshes(root, chunk = 30) {
     const geos = list.map((o) => {
       const g = o.geometry.clone();
       g.applyMatrix4(o.matrixWorld);
+      // The merge drops the node transform, so a mirrored instance loses the front-face flip
+      // three.js was doing for it: bake the winding in, or the part is lit from behind.
+      if (o.matrixWorld.determinant() < 0) flipWinding(g);
       return g;
     });
     let merged = null;
