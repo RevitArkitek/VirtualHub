@@ -142,7 +142,8 @@ SCENE_FILES = ("scene.glb", "colliders.json", "railings.json", "textures.json")
 
 
 def publish_library(out_dir, *, name, file_name=None, file_path=None, view=None,
-                    triangles=0, source="ingetrazo", source_label="IngeTrazo") -> str:
+                    triangles=0, source="ingetrazo", source_label="IngeTrazo",
+                    progress=None) -> str:
     """Copy an export into the library, one folder per source file name.
 
     Metadata is written last, so an interrupted publish is a folder the homepage ignores rather
@@ -155,8 +156,11 @@ def publish_library(out_dir, *, name, file_name=None, file_path=None, view=None,
     scene = entry / "scene"
     scene.mkdir(parents=True, exist_ok=True)
 
-    for fname in SCENE_FILES:
+    for i, fname in enumerate(SCENE_FILES):
         src, dst = Path(out_dir) / fname, scene / fname
+        # The GLB is the whole cost here: a 155 MB copy is the last thing the user waits for.
+        if progress is not None:
+            progress(i / len(SCENE_FILES), f"copying {fname}")
         if src.is_file():
             tmp = dst.with_suffix(dst.suffix + ".tmp")
             shutil.copyfile(src, tmp)
@@ -444,7 +448,7 @@ def _wall_pieces(q0, q1, y0, y1, walk, min_len):
 
 
 def build_manifest(faces, *, name="IngeTrazo model", eye_height=EYE_HEIGHT,
-                   openings=None, options=None):
+                   openings=None, options=None, progress=None):
     """Turn world-space faces into the viewer's collision manifest.
 
     ``faces`` — dicts: ``poly`` (list of (x,y,z), Z up, outer loop, ordered),
@@ -478,7 +482,10 @@ def build_manifest(faces, *, name="IngeTrazo model", eye_height=EYE_HEIGHT,
 
     # Pass 1 — what you can stand on. The wall pass needs these to tell the
     # edge of a floor from a wall.
-    for face in faces:
+    total = max(1, len(faces))
+    for i, face in enumerate(faces):
+        if progress is not None and (i & 511) == 0:
+            progress(0.4 * i / total, f"floors: {i:,} / {total:,} faces")
         poly = face.get("poly") or []
         if len(poly) < 3 or face.get("interior"):
             continue
@@ -529,7 +536,9 @@ def build_manifest(faces, *, name="IngeTrazo model", eye_height=EYE_HEIGHT,
 
     # Pass 2 — what stops you.
     walk = _walk_index(surfaces, terrain)
-    for face in faces:
+    for i, face in enumerate(faces):
+        if progress is not None and (i & 511) == 0:
+            progress(0.4 + 0.6 * i / total, f"walls: {i:,} / {total:,} faces")
         poly = face.get("poly") or []
         if len(poly) < 3 or face.get("interior"):
             continue
@@ -597,6 +606,9 @@ def build_manifest(faces, *, name="IngeTrazo model", eye_height=EYE_HEIGHT,
     if step_edges:
         warnings.append(f"{step_edges} slab edge(s) at stair heads were walked "
                         "as steps, not walls")
+
+    if progress is not None:
+        progress(1.0, f"{len(segments):,} wall runs, {len(surfaces):,} surfaces")
 
     return {
         "name": name,
@@ -874,7 +886,7 @@ def _collect_group_openings(scene, hints):
     return boxes, names
 
 
-def collect_faces(scene, options=None):
+def collect_faces(scene, options=None, progress=None):
     """World-space faces for the collider pass, plus the opening boxes.
 
     Returns ``(faces, openings, notes, stats)``. Reads only — no undo step, no
@@ -901,8 +913,14 @@ def collect_faces(scene, options=None):
 
     faces, openings, notes = [], [], []
     tagged = 0
+    read = 0
     layer_faces, layer_groups = {}, {}
     for face, _attrs in walker:
+        read += 1
+        if progress is not None and (read & 511) == 0:
+            # No total to divide by: the walker is a generator over the whole scene, and counting
+            # it first would double the work. The bar creeps with the count, which is shown.
+            progress(_creep(read), f"{read:,} faces read")
         if getattr(face, "interior", False):
             continue                     # inside a solid, not a boundary
         try:
@@ -976,6 +994,8 @@ def collect_faces(scene, options=None):
     stats = {"tagged": tagged, "ifc_openings": ifc_openings,
              "layer_faces": layer_faces, "layer_groups": layer_groups,
              "hints": hints}
+    if progress is not None:
+        progress(1.0, f"{len(faces):,} faces read")
     return faces, openings, notes, stats
 
 
@@ -1091,7 +1111,62 @@ def fix_glb_image_mimes(path):
     return changed
 
 
-def export(scene, *, name=None, write_glb=True, options=None, file_path=None, view=None):
+class _Progress:
+    """Throttled bridge between the export and the host's progress bar.
+
+    The export runs on the GUI thread, so every report is also the only chance the window gets to
+    repaint: sixty a second would spend more time painting than exporting. A callback that raises
+    is swallowed — a progress bar must never be able to fail an export.
+    """
+
+    def __init__(self, callback, interval=0.08):
+        self.callback = callback
+        self.interval = interval
+        self.last = 0.0
+        self.last_text = None
+
+    def __call__(self, fraction, text=None):
+        if self.callback is None:
+            return
+        now = time.monotonic()
+        # A new message always gets through even inside the throttle window. Dropping one is what
+        # left the bar showing the previous stage's position while the export had already moved on:
+        # a stage ends, reports 1.0, and the next stage's first report arrives 20 ms later.
+        if (fraction is not None and fraction < 1.0 and text == self.last_text
+                and now - self.last < self.interval):
+            return
+        self.last = now
+        self.last_text = text
+        try:
+            self.callback(fraction, text)
+        except Exception:
+            pass
+
+
+def _band(progress, lo, hi):
+    """Remap a stage's own 0..1 onto its slice of the overall bar."""
+    if progress is None:
+        return None
+
+    def report(fraction, text=None):
+        progress(None if fraction is None else lo + (hi - lo) * max(0.0, min(1.0, fraction)), text)
+
+    return report
+
+
+def _creep(n, half=20_000):
+    """A 0..1 estimate for a walk with no known end, from the count so far.
+
+    The face walk is a generator over the whole scene: counting it first means walking it twice,
+    which would double the export. This rises with the count — which the status line shows, so the
+    number on screen is real — and tops out below the end of its band, so the bar can never claim
+    the stage finished before it has.
+    """
+    return 0.95 * n / (n + half)
+
+
+def export(scene, *, name=None, write_glb=True, options=None, file_path=None, view=None,
+           progress=None):
     """Write scene.glb + colliders.json into the export directory, then publish to the library.
 
     GUI thread. The export directory is the "last export" the legacy viewer paths read; the library
@@ -1102,9 +1177,16 @@ def export(scene, *, name=None, write_glb=True, options=None, file_path=None, vi
     t0 = time.time()
     notes = []
 
+    # progress(fraction|None, text). None means "working, no total known": the GLB writer lives in
+    # the frozen app, so that phase gets an honest busy bar rather than a made-up percentage.
+    report = _Progress(progress)
+
     glb_path = out / "scene.glb"
     if write_glb:
         from formats.gltf import save_glb
+        # The writer lives in the frozen app and takes no callback, so this step cannot report. Say
+        # so and hold the bar at the start of its slice; it must never look finished while running.
+        report(0.0, "writing scene.glb (this step cannot report progress)")
         save_glb(scene, glb_path)
         try:
             fixed = fix_glb_image_mimes(glb_path)
@@ -1114,10 +1196,13 @@ def export(scene, *, name=None, write_glb=True, options=None, file_path=None, vi
         except Exception as exc:
             notes.append(f"could not check the GLB's image types ({exc})")
 
-    faces, openings, read_notes, stats = collect_faces(scene, options)
+    report(0.15, "scene.glb written")
+    faces, openings, read_notes, stats = collect_faces(scene, options, _band(report, 0.15, 0.70))
     notes += read_notes
+    report(0.70, f"{len(faces):,} faces read")
     manifest = build_manifest(faces, name=name or "IngeTrazo model",
-                              openings=openings, options=options)
+                              openings=openings, options=options,
+                              progress=_band(report, 0.70, 0.86))
     n_layer = sum(stats["layer_groups"].values()) + len(stats["layer_faces"])
     names = sorted(set(list(stats["layer_groups"]) + list(stats["layer_faces"])))
     if stats["ifc_openings"] or n_layer:
@@ -1130,6 +1215,7 @@ def export(scene, *, name=None, write_glb=True, options=None, file_path=None, vi
                      + ", ".join(stats["hints"]))
     notes.append(f"{manifest['opening_runs']} wall run(s) dropped as openings")
 
+    report(0.88, "writing colliders.json")
     with open(out / "colliders.json", "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, separators=(",", ":"))
     manifest["_notes"] = notes + manifest["warnings"]
@@ -1143,6 +1229,7 @@ def export(scene, *, name=None, write_glb=True, options=None, file_path=None, vi
     # is complete and walkable either way.
     manifest["_slug"] = None
     if write_glb:
+        report(0.90, "publishing to the library")
         try:
             manifest["_slug"] = publish_library(
                 out,
@@ -1151,11 +1238,13 @@ def export(scene, *, name=None, write_glb=True, options=None, file_path=None, vi
                 file_path=file_path,
                 view=view,
                 triangles=int(manifest.get("triangleCount") or 0),
+                progress=_band(report, 0.90, 1.0),
             )
         except Exception as exc:
             notes.append(f"could not add this export to the model library ({exc})")
             manifest["_notes"] = notes + manifest["warnings"]
 
+    report(1.0, "done")
     return manifest
 
 
@@ -1524,8 +1613,8 @@ def _report_lines(m):
 def _make_dialog(viewport):
     from PySide6.QtCore import QUrl
     from PySide6.QtGui import QDesktopServices
-    from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel,
-                                   QLineEdit, QMessageBox, QPlainTextEdit,
+    from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel,
+                                   QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
                                    QPushButton, QSpinBox, QVBoxLayout)
 
     class VrDialog(QDialog):
@@ -1567,6 +1656,17 @@ def _make_dialog(viewport):
             row.addStretch(1)
             lay.addLayout(row)
 
+            self.bar = QProgressBar()
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(0)
+            self.bar.setTextVisible(True)
+            self.bar.setFormat("%p%")
+            self.bar.setFixedHeight(14)
+            self.status = QLabel("")
+            self.status.setWordWrap(True)
+            lay.addWidget(self.bar)
+            lay.addWidget(self.status)
+
             self.log = QPlainTextEdit()
             self.log.setReadOnly(True)
             self.log.setMinimumHeight(190)
@@ -1578,69 +1678,110 @@ def _make_dialog(viewport):
             desktop = QPushButton("Export && desktop preview")
             again = QPushButton("Re-export only")
             close = QPushButton("Close")
+            self._buttons = (headset, desktop, again, close)
             for b in (headset, desktop, again):
                 btns.addWidget(b)
             btns.addStretch(1)
             btns.addWidget(close)
             lay.addLayout(btns)
 
+            # Guards re-entry: the dialog stays enabled so the bar repaints properly, so the
+            # buttons have to carry the "busy" state themselves.
+            self._busy = False
+
             headset.clicked.connect(lambda: self.do_export("quest"))
             desktop.clicked.connect(lambda: self.do_export("desktop"))
             again.clicked.connect(lambda: self.do_export(None))
             close.clicked.connect(self.close)
 
+        def show_progress(self, fraction, text=None):
+            """Called from inside export(); this is also the one chance the bar gets to repaint.
+
+            The bar only ever moves forward. A stage that finishes at 70% and a following stage
+            whose first report lands a hair lower must not make it step backwards — that reads as a
+            broken export, and it is why this is a max() rather than an assignment.
+            """
+            if fraction is not None:
+                value = int(max(0.0, min(1.0, fraction)) * 1000)
+                if value > self.bar.value():
+                    self.bar.setValue(value)
+            if text:
+                self.status.setText(f"{text} — {time.monotonic() - self._started:.0f} s")
+            QApplication.processEvents()
+
         def do_export(self, where):
-            self.setEnabled(False)
+            if self._busy:
+                return
+            self._busy = True
+            for b in self._buttons:
+                b.setEnabled(False)
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(0)
+            self._started = time.monotonic()
+            self.status.setText("exporting…")
             self.log.setPlainText("exporting…")
             self.repaint()
+
             try:
-                m = export(viewport.scene, name=document_name(viewport),
-                           file_path=document_path(viewport),
-                           options={"walls": self.untagged.isChecked(),
-                                    "opening_layers": self.opening_layers.text()})
-            except Exception as exc:
-                detail = traceback.format_exc()
-                saved = ""
                 try:
-                    log = export_dir() / "export-error.log"
-                    log.write_text(detail, encoding="utf-8")
-                    saved = f"\n\nfull traceback: {log}"
-                except Exception:
-                    pass
-                self.log.setPlainText(detail)
-                QMessageBox.warning(self, "IngeTrazo VR", f"Export failed:\n{exc}{saved}")
-                self.setEnabled(True)
-                return
-            slug = m.get("_slug")
-            model_path = f"/viewer.html?model={quote(slug)}" if slug else "/viewer.html"
-            text = "\n".join(_report_lines(m))
-            try:
-                port, reused = start_server(self.port_spin.value())
-                self.port = port
-                text += (f"\nthis PC:   http://localhost:{port}/"
-                         + ("  (already running)" if reused else ""))
-                if slug:
-                    text += f"\nmodel:     http://localhost:{port}{model_path}"
-                text += f"\nlibrary:   {len(list_models())} model(s) listed at /"
-                https = start_https(port + 1)
-                self.https = https
-                if https:
-                    text += (f"\nheadset:   https://{lan_address()}:{https}/"
-                             "\n           accept the certificate warning once, then "
-                             "Enter VR works")
-                else:
-                    text += ("\nheadset:   no https (openssl not found) — connect the "
-                             "headset over USB and use adb")
-            except Exception as exc:
-                text += f"\nserver:  FAILED — {exc}"
-            if where == "desktop" and self.port:
-                QDesktopServices.openUrl(QUrl(f"http://localhost:{self.port}{model_path}"))
-                text += "\ndesktop preview opened in your browser"
-            if where == "quest" and self.port:
-                ok, msg = open_on_headset(self.port, self.https, model_path)
-                text += "\nheadset:   " + msg + ("" if ok else "  (the export is still served)")
-            self.log.setPlainText(text)
-            self.setEnabled(True)
+                    m = export(viewport.scene, name=document_name(viewport),
+                               file_path=document_path(viewport),
+                               options={"walls": self.untagged.isChecked(),
+                                        "opening_layers": self.opening_layers.text()},
+                               progress=self.show_progress)
+                except Exception as exc:
+                    detail = traceback.format_exc()
+                    saved = ""
+                    try:
+                        log = export_dir() / "export-error.log"
+                        log.write_text(detail, encoding="utf-8")
+                        saved = f"\n\nfull traceback: {log}"
+                    except Exception:
+                        pass
+                    self.status.setText("export failed")
+                    self.bar.setRange(0, 1000)
+                    self.bar.setValue(0)
+                    self.log.setPlainText(detail)
+                    QMessageBox.warning(self, "IngeTrazo VR", f"Export failed:\n{exc}{saved}")
+                    return
+
+                self.bar.setRange(0, 1000)
+                self.bar.setValue(1000)
+                self.status.setText(f"exported in {m['_seconds']:.0f} s — starting the server…")
+                slug = m.get("_slug")
+                model_path = f"/viewer.html?model={quote(slug)}" if slug else "/viewer.html"
+                text = "\n".join(_report_lines(m))
+                try:
+                    port, reused = start_server(self.port_spin.value())
+                    self.port = port
+                    text += (f"\nthis PC:   http://localhost:{port}/"
+                             + ("  (already running)" if reused else ""))
+                    if slug:
+                        text += f"\nmodel:     http://localhost:{port}{model_path}"
+                    text += f"\nlibrary:   {len(list_models())} model(s) listed at /"
+                    https = start_https(port + 1)
+                    self.https = https
+                    if https:
+                        text += (f"\nheadset:   https://{lan_address()}:{https}/"
+                                 "\n           accept the certificate warning once, then "
+                                 "Enter VR works")
+                    else:
+                        text += ("\nheadset:   no https (openssl not found) — connect the "
+                                 "headset over USB and use adb")
+                except Exception as exc:
+                    text += f"\nserver:  FAILED — {exc}"
+                if where == "desktop" and self.port:
+                    QDesktopServices.openUrl(QUrl(f"http://localhost:{self.port}{model_path}"))
+                    text += "\ndesktop preview opened in your browser"
+                if where == "quest" and self.port:
+                    ok, msg = open_on_headset(self.port, self.https, model_path)
+                    text += "\nheadset:   " + msg + ("" if ok else "  (the export is still served)")
+                self.status.setText(f"exported in {m['_seconds']:.0f} s")
+                self.log.setPlainText(text)
+            finally:
+                self._busy = False
+                for b in self._buttons:
+                    b.setEnabled(True)
 
     return VrDialog()
 

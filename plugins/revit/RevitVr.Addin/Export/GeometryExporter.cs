@@ -1,5 +1,6 @@
 using Autodesk.Revit.DB;
 using RevitVr.Core.Gltf;
+using RevitVr.Core.Progress;
 
 namespace RevitVr.Addin.Export;
 
@@ -59,7 +60,7 @@ public sealed class GeometryExporter
     /// <summary>Appearance-asset textures, for the export report.</summary>
     public TextureLibrary Textures => _textures;
 
-    public void Export(View view)
+    public void Export(View view, StageProgress? progress = null)
     {
         var options = new Options
         {
@@ -70,8 +71,14 @@ public sealed class GeometryExporter
 
         var collector = new FilteredElementCollector(_doc, view.Id).WhereElementIsNotElementType();
 
-        foreach (var element in collector)
+        // The count first, so the bar can show "12,340 / 88,000" instead of an endless animation.
+        // A model's element list is cheap to hold; the geometry walk is what takes the time.
+        var elements = collector.ToElements();
+        var track = StageProgress.OrNone(progress);
+
+        for (var i = 0; i < elements.Count; i++)
         {
+            var element = elements[i];
             GeometryElement? geometry;
             try
             {
@@ -82,10 +89,17 @@ public sealed class GeometryExporter
                 // a handful of elements (imports, some MEP) throw depending on the view
                 continue;
             }
-            if (geometry is null) continue;
 
-            Elements++;
-            Walk(geometry, Transform.Identity, element, 0);
+            if (geometry is not null)
+            {
+                Elements++;
+                Walk(geometry, Transform.Identity, element, 0);
+            }
+
+            // Every 64th element: the string is only built when it is actually going to be shown.
+            if ((i & 63) == 0 || i == elements.Count - 1)
+                track.Report((i + 1) / (double)Math.Max(1, elements.Count),
+                             $"{i + 1:N0} / {elements.Count:N0} elements, {Instances:N0} instances");
         }
 
         if (Instances == 0)

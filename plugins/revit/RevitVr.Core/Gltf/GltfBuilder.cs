@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using RevitVr.Core.Progress;
 
 namespace RevitVr.Core.Gltf;
 
@@ -151,23 +152,29 @@ public sealed class GltfBuilder
     /// has to be measured against the whole model — a wall darkens the floor whether or not they
     /// ended up under the same material.
     /// </summary>
-    public AoReport BakeVertexOcclusion(AoOptions? options = null)
+    public AoReport BakeVertexOcclusion(AoOptions? options = null, StageProgress? progress = null)
     {
         var o = options ?? new AoOptions();
         if (_used.Count == 0) return new AoReport(0, 0, 0, 0, 0, false, false);
 
+        var track = StageProgress.OrNone(progress);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var trianglesBefore = TriangleCount;
 
+        track.Report(0.02, "subdividing large triangles");
         var subdivided = SubdivideForShading(o.MaxEdge, o.MaxTriangles);
 
         AssembleSoup(out var positions, out var normals, out var indices, out var offsets, out _);
         var vertexCount = positions.Length / 3;
 
         var ao = new float[vertexCount];
-        VertexOcclusion.Compute(positions, normals, indices, o, ao);
+        VertexOcclusion.Compute(positions, normals, indices, o, ao,
+            (done, total) => track.Report(0.05 + 0.9 * done / Math.Max(1, total),
+                                          $"{done:N0} / {total:N0} vertices, {o.Rays} rays"));
+        track.Report(0.96, "smoothing");
         VertexOcclusion.Smooth(ao, indices, o.SmoothingIterations, o.SmoothingStrength);
         WriteVertexColors(ao, offsets);
+        track.Report(1.0, $"{vertexCount:N0} vertices");
 
         sw.Stop();
         return new AoReport(vertexCount, o.Rays, trianglesBefore, TriangleCount,
@@ -436,9 +443,10 @@ public sealed class GltfBuilder
     }
 
     /// <summary>Returns the finished GLB bytes.</summary>
-    public byte[] Build()
+    public byte[] Build(StageProgress? progress = null)
     {
         if (_used.Count == 0) return BuildEmpty();
+        var track = StageProgress.OrNone(progress);
 
         using var bin = new MemoryStream();
         var accessors = new List<Action<Utf8JsonWriter>>();
@@ -453,9 +461,12 @@ public sealed class GltfBuilder
         Span<byte> tmp = stackalloc byte[12];
         Span<byte> ftmp = stackalloc byte[4];
 
-        foreach (var m in _used)
+        var materials = Math.Max(1, _used.Count);
+        for (var mi = 0; mi < _used.Count; mi++)
         {
+            var m = _used[mi];
             var textured = m.BaseTexture >= 0 || m.NormalTexture >= 0;
+            track.Report(0.70 * mi / materials, $"material {mi + 1:N0} of {_used.Count:N0}");
 
             Align();
             var posOff = bin.Length;
@@ -811,6 +822,7 @@ public sealed class GltfBuilder
         }
 
         var jsonBytes = json.ToArray();
+        track.Report(0.90, "laying out the JSON chunk");
         var jsonPadded = (jsonBytes.Length + 3) & ~3;
         var binPadded = (binBytes.Length + 3) & ~3;
         var total = 12 + 8 + jsonPadded + 8 + binPadded;
@@ -828,6 +840,7 @@ public sealed class GltfBuilder
         BitConverter.TryWriteBytes(span[binHeader..(binHeader + 4)], (uint)binPadded);
         BitConverter.TryWriteBytes(span[(binHeader + 4)..(binHeader + 8)], 0x004E4942u); // "BIN"
         binBytes.CopyTo(span[(binHeader + 8)..]);
+        track.Report(1.0, $"{outBytes.Length / 1048576.0:0.0} MB");
         return outBytes;
     }
 

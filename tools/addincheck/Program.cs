@@ -192,8 +192,10 @@ if (libType != null)
     Environment.SetEnvironmentVariable("VRHUB_LIBRARY", Path.Combine(scratch, "library"));
 
     var publish = libType.GetMethod("Publish")!;
+    // The last argument is the optional progress sink (null = report nowhere), which is what the
+    // export adds for its progress bar.
     var slug = (string)publish.Invoke(null,
-        new object?[] { export, "Check Model", @"C:\models\Check Model.rvt", "Level 1", 1234, 2025 })!;
+        new object?[] { export, "Check Model", @"C:\models\Check Model.rvt", "Level 1", 1234, 2025, null })!;
     var entry = Path.Combine(scratch, "library", slug);
     Check("publish copies the scene", File.Exists(Path.Combine(entry, "scene", "scene.glb")));
     Check("publish writes metadata", File.Exists(Path.Combine(entry, "meta.json")));
@@ -201,7 +203,7 @@ if (libType != null)
     Check("metadata names the source", meta.Contains("\"source\"") && meta.Contains("revit"));
     Check("metadata carries the triangle count", meta.Contains("1234"));
 
-    publish.Invoke(null, new object?[] { export, "Check Model", null, "Level 2", 4321, 2025 });
+    publish.Invoke(null, new object?[] { export, "Check Model", null, "Level 2", 4321, 2025, null });
     var entries = Directory.GetDirectories(Path.Combine(scratch, "library"));
     Check("re-publish replaces the entry", entries.Length == 1, entries.Length + " entr(ies)");
     Check("re-publish refreshes the metadata",

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
 using RevitVr.Core.Gltf;
+using RevitVr.Core.Progress;
 using RevitVr.Core.Scene;
 
 namespace RevitVr.Addin.Export;
@@ -102,24 +103,52 @@ public static class ExportJob
     /// </summary>
     private const int HeavySceneTriangles = 6_000_000;
 
-    public static ExportOutcome Run(Document doc, View view)
+    public static ExportOutcome Run(Document doc, View view, IExportProgress? progress = null)
     {
+        var p = progress ?? NullExportProgress.Instance;
         var sw = Stopwatch.StartNew();
         var dir = Paths.ExportDir;
         var glbPath = Path.Combine(dir, "scene.glb");
         var jsonPath = Path.Combine(dir, "colliders.json");
+
+        // Baked occlusion subdivides large triangles and shades per vertex, so it changes the mesh.
+        // It is off by default: the honest baseline is the model as Revit exports it, and it can be
+        // switched on in settings.ini once the geometry itself looks right.
+        var settings = ExportSettings.Load();
+
+        // How the bar is divided. The element walk is most of a normal export; the bake is only
+        // given room when it actually runs — a switched-off stage would otherwise leave the bar
+        // sitting still for the whole collider pass, which reads as a hang.
+        double at = 0;
+        var geometryBand = settings.BakeOcclusion ? 0.58 : 0.84;
+        var geometryTrack = new StageProgress(p, "reading geometry", at, geometryBand);
+        at = geometryBand;
+
+        StageProgress? bakeTrack = null;
+        if (settings.BakeOcclusion)
+        {
+            bakeTrack = new StageProgress(p, "baking occlusion", at, at + 0.22);
+            at += 0.22;
+        }
+
+        var sceneBand = at + 0.04;
+        var sceneTrack = new StageProgress(p, "building the scene", at, sceneBand);
+        at = sceneBand;
+
+        var colliderBand = at + 0.08;
+        var colliderTrack = new StageProgress(p, "building colliders", at, colliderBand);
+        at = colliderBand;
+
+        var publishTrack = new StageProgress(p, "publishing to the library", at, 1.0);
+
+        p.Report("reading geometry", 0, doc.Title);
 
         // ---- render geometry -------------------------------------------------
         // A direct model walk rather than CustomExporter: only this way do family instances keep
         // their placement, which is what doors, windows, mullions and furniture all are.
         var builder = new GltfBuilder();
         var harvest = new GeometryExporter(doc, builder);
-        harvest.Export(view);
-
-        // Baked occlusion subdivides large triangles and shades per vertex, so it changes the mesh.
-        // It is off by default: the honest baseline is the model as Revit exports it, and it can be
-        // switched on in settings.ini once the geometry itself looks right.
-        var settings = ExportSettings.Load();
+        harvest.Export(view, geometryTrack);
 
         AoReport? ao = null;
         if (settings.BakeOcclusion)
@@ -130,11 +159,20 @@ public static class ExportJob
                 Rays = tris > 750_000 ? 16 : tris > 300_000 ? 24 : settings.Rays,
                 MaxEdge = tris > 1_000_000 ? 0f : tris > 300_000 ? 1.0f : settings.SubdivisionMetres,
             };
-            ao = builder.BakeVertexOcclusion(aoOptions);
+
+            // The bake is pure computation over the assembled soup — every Revit call is already
+            // done — and it saturates every core. On a worker, this thread stays free to pump the
+            // bar, which is what makes per-vertex progress possible at all.
+            ao = progress is IExportProgressHost host
+                ? host.RunDetached(() => builder.BakeVertexOcclusion(aoOptions, bakeTrack))
+                : builder.BakeVertexOcclusion(aoOptions, bakeTrack);
         }
 
-        var glb = builder.Build();
+        sceneTrack.Report(0.1, "assembling the GLB");
+        var glb = builder.Build(sceneTrack);
+        sceneTrack.Report(0.85, $"{glb.Length / 1048576.0:0.0} MB");
         File.WriteAllBytes(glbPath, glb);
+        sceneTrack.Report(1.0, "scene.glb written");
 
         // ---- manifest + collision -------------------------------------------
         var manifest = new SceneManifest
@@ -146,7 +184,7 @@ public static class ExportJob
         };
 
         SetSpawnFromView(view, manifest);
-        var stats = ColliderExtractor.Build(doc, view, manifest);
+        var stats = ColliderExtractor.Build(doc, view, manifest, colliderTrack);
         ApplySpawnSanity(manifest);
         File.WriteAllText(jsonPath, manifest.ToJson());
 
@@ -236,7 +274,10 @@ public static class ExportJob
             builder.TriangleCount, builder.MaterialCount, manifest.Segments.Count, stats.Openings, glb.Length);
 
         if (builder.TriangleCount == 0)
+        {
+            p.Report("done", 1.0, "nothing to export");
             return outcome with { Ok = false, Message = "Nothing exported. Is the view empty or cropped out?" };
+        }
 
         // Publish into the shared library the homepage lists. Keyed by the document's file name,
         // so this export replaces the previous card for the same project rather than adding one.
@@ -249,7 +290,8 @@ public static class ExportJob
                 string.IsNullOrWhiteSpace(doc.PathName) ? null : doc.PathName,
                 view.Name,
                 builder.TriangleCount,
-                int.TryParse(doc.Application.VersionNumber, out var rv) ? rv : 0);
+                int.TryParse(doc.Application.VersionNumber, out var rv) ? rv : 0,
+                publishTrack);
 
             outcome = outcome with
             {
@@ -266,6 +308,7 @@ public static class ExportJob
             };
         }
 
+        p.Report("done", 1.0, $"{builder.TriangleCount:N0} triangles");
         return outcome;
     }
 

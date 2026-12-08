@@ -1,5 +1,6 @@
 ﻿using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
+using RevitVr.Core.Progress;
 using RevitVr.Core.Scene;
 
 namespace RevitVr.Addin.Export;
@@ -105,8 +106,10 @@ public static class ColliderExtractor
         public readonly List<(double A, double B)> Cuts = new();
     }
 
-    public static ColliderStats Build(Document doc, View view, SceneManifest manifest)
+    public static ColliderStats Build(Document doc, View view, SceneManifest manifest,
+                                      StageProgress? progress = null)
     {
+        var track = StageProgress.OrNone(progress);
         var runs = new List<WallRun>();
 
         foreach (var wall in new FilteredElementCollector(doc, view.Id).OfClass(typeof(Wall)).Cast<Wall>())
@@ -139,7 +142,10 @@ public static class ColliderExtractor
             });
         }
 
+        track.Report(0.30, $"{runs.Count:N0} wall runs read");
+
         var (doorStats, openings) = CutDoorOpenings(doc, view, runs);
+        track.Report(0.42, $"{doorStats.Found:N0} doors, {doorStats.Matched:N0} matched a wall");
 
         foreach (var run in runs)
         {
@@ -166,12 +172,19 @@ public static class ColliderExtractor
             }
         }
 
+        track.Report(0.50, $"{manifest.Segments.Count:N0} wall segments");
+
         var floors = AddFloorSurfaces(doc, view, manifest);
         var wallSegments = manifest.Segments.Count;
+        track.Report(0.58, $"{floors.Outlined + floors.FromBox:N0} floor and roof surfaces");
         var treads = AddStairSurfaces(doc, view, manifest);
+        track.Report(0.64, $"{treads:N0} stair treads");
         var terrainTris = AddTerrainTriangles(doc, view, manifest);
+        track.Report(0.70, $"{terrainTris:N0} terrain triangles");
         var obstacles = AddInstanceObstacles(doc, view, manifest);
+        track.Report(0.78, $"{obstacles:N0} obstacle boxes");
         var railings = AddRailingColliders(doc, view, manifest);
+        track.Report(0.94, $"{railings.Boxes:N0} railing colliders");
 
         manifest.Warnings.Add(
             $"{runs.Count} wall runs → {wallSegments} wall segments, {obstacles} obstacle boxes; doors: " +
@@ -260,6 +273,7 @@ public static class ColliderExtractor
         if (manifest.Surfaces.Count == 0)
             manifest.Warnings.Add("No floor slabs in view; using level elevations for walking height");
 
+        track.Report(1.0);
         return new ColliderStats(
             runs.Count, manifest.Segments.Count, openings,
             doorStats.Found, doorStats.Matched, doorStats.Unmatched,

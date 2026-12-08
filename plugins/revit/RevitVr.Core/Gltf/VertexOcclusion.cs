@@ -58,7 +58,8 @@ public static class VertexOcclusion
     /// Fills <paramref name="aoOut"/> with one value per vertex, 0 (fully enclosed) to 1 (open).
     /// </summary>
     public static void Compute(float[] positions, float[] normals, int[] indices,
-                               AoOptions options, float[] aoOut)
+                               AoOptions options, float[] aoOut,
+                               Action<int, int>? progress = null)
     {
         var vertexCount = positions.Length / 3;
         if (vertexCount == 0) return;
@@ -135,6 +136,11 @@ public static class VertexOcclusion
             var raw = 1f - (float)occluded / rays;              // 0 = enclosed, 1 = open
             var shaded = 1f - options.Strength * (1f - raw);    // strength decides how dark it gets
             aoOut[i] = Math.Clamp(shaded, options.Floor, 1f);
+
+            // One report every 1024 vertices. The loop runs on every core at once, so the counter
+            // is the loop index rather than an increment: it only has to be roughly monotonic for
+            // a progress bar, and this costs nothing to share.
+            if (progress is not null && (i & 1023) == 0) progress(i, vertexCount);
         });
     }
 

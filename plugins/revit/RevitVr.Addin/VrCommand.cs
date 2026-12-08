@@ -28,15 +28,24 @@ public sealed class VrCommand : IExternalCommand
         }
 
         ExportOutcome outcome;
+        var progress = new ProgressWindow("RevitVR — exporting " + uidoc.Document.Title);
         try
         {
-            outcome = ExportJob.Run(uidoc.Document, view);
+            progress.Show();
+            App.Log($"export start: {uidoc.Document.Title}, view {view.Name}");
+            outcome = ExportJob.Run(uidoc.Document, view, progress);
         }
         catch (Exception ex)
         {
+            progress.Finish();
             message = ex.Message;
             TaskDialog.Show("RevitVR — export failed", ex.Message + "\n\n" + ex.StackTrace);
             return Result.Failed;
+        }
+        finally
+        {
+            // Before the report dialog: that dialog has to be reachable, not behind a topmost window.
+            progress.Finish();
         }
 
         if (!outcome.Ok)

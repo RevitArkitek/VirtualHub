@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using RevitVr.Core.Progress;
 
 namespace RevitVr.Addin.Export;
 
@@ -38,8 +39,10 @@ public static class ModelLibrary
     /// Returns the slug — the URL segment that opens this model.
     /// </summary>
     public static string Publish(string exportDir, string docTitle, string? docPath, string? view,
-                                 int triangles, int revitVersion)
+                                 int triangles, int revitVersion,
+                                 StageProgress? progress = null)
     {
+        var track = StageProgress.OrNone(progress);
         var slug = Slugify(docTitle);
         var entry = Path.Combine(Root, slug);
         var sceneDir = Path.Combine(entry, "scene");
@@ -48,13 +51,19 @@ public static class ModelLibrary
         // railings.json and textures.json are sidecars: present for Revit exports, absent for
         // IngeTrazo's. A file the previous export wrote and this one did not must not linger,
         // or the card would claim detail the scene no longer has.
-        foreach (var file in new[] { "scene.glb", "colliders.json", "railings.json", "textures.json" })
+        var copy = new[] { "scene.glb", "colliders.json", "railings.json", "textures.json" };
+        for (var i = 0; i < copy.Length; i++)
         {
+            var file = copy[i];
             var src = Path.Combine(exportDir, file);
             var dst = Path.Combine(sceneDir, file);
+            // The GLB is the whole cost here — a 155 MB copy is not instant, and it is the last
+            // thing the user waits for.
+            track.Report(i / (double)copy.Length, $"copying {file}");
             if (File.Exists(src)) CopyAtomic(src, dst);
             else if (File.Exists(dst)) File.Delete(dst);
         }
+        track.Report(1.0, "scene files copied");
 
         var meta = new
         {
