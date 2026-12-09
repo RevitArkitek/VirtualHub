@@ -55,11 +55,32 @@ export class CollisionWorld {
     this.terrainCell = 8;
     for (const t of terrain || []) this._addTerrainTriangle(t);
 
+    // Standing surfaces are read every frame by groundAt(), and a model drawn part by part can
+    // carry a hundred thousand of them (Winterfell: 99,434 one-block floors). Walking that list
+    // linearly is the single most expensive thing this class does, so surfaces are bucketed by
+    // plan cell exactly like walls. A surface goes into every cell its rectangle touches, so any
+    // point inside it finds it; the few that cover too many cells (a site plate, a slab spanning
+    // the model) go in `bigSurfaces`, which is small and scanned every call.
+    this.surfaceCell = cellSize;
+    this.surfaceGrid = new Map();
+    this.bigSurfaces = [];
+    this._indexSurfaces();
+
     this.cellSize = cellSize;
     this.grid = new Map();
     this.stats = { tests: 0, gridCells: 0 };
 
-    for (const s of segments) {
+    // A wall arrives as one barrier per face, so most walls are two boxes a few centimetres to a
+    // few tens of centimetres apart. The capsule needs 2 x radii to fit between them, so every such
+    // pair is a slot the player is shoved into every frame: on the Winterfell export 31% of the
+    // 88,542 runs were the second face of a wall. Collapsing each pair into one barrier of the
+    // measured thickness removes the slot without moving the wall.
+    const collapsed = collapseFacingPairs(segments);
+    this.stats.pairsCollapsed = collapsed.pairs;
+    // what the debug overlay should draw: the boxes the engine actually uses, not the raw pairs
+    this.collapsedSegments = collapsed.segments;
+
+    for (const s of collapsed.segments) {
       if (s.solid === false) continue;
       const dx = s.x2 - s.x1;
       const dz = s.z2 - s.z1;
@@ -112,6 +133,14 @@ export class CollisionWorld {
   /**
    * Pushes a vertical capsule out of every wall it overlaps.
    * Mutates `pos` in place and returns true if anything blocked.
+   *
+   * Each iteration applies only the deepest overlap, then re-tests. Applying every push in turn
+   * let one barrier undo another: where two runs overlap the capsule slightly — a corner, the two
+   * faces of a wall, the end of one run reaching into the next — each push re-inserted the capsule
+   * into the other, and on the shipping Winterfell export the player stayed displaced frame after
+   * frame for as long as they stood there (27 of 336 sampled mid-level spots never settled).
+   * Deepest-first converges: every iteration removes the worst overlap, so a frame's outcome does
+   * not depend on the order the grid happened to list the boxes in.
    * @param {{x:number,z:number}} pos
    * @param {number} radius   player radius, metres
    * @param {number} feetY    bottom of the capsule
@@ -119,9 +148,10 @@ export class CollisionWorld {
    */
   resolve(pos, radius, feetY, headY) {
     let blocked = false;
-    for (let iter = 0; iter < 3; iter++) {
-      let moved = false;
+    for (let iter = 0; iter < 4; iter++) {
       const near = this._near(pos.x, pos.z);
+      let best = 0, pushX = 0, pushZ = 0;
+
       for (let i = 0; i < near.length; i++) {
         const s = this.segments[near[i]];
         this.stats.tests++;
@@ -143,29 +173,36 @@ export class CollisionWorld {
 
         if (d2 > radius * radius) continue;
 
+        let dx, dz, mag;
         if (d2 > 1e-10) {
           const d = Math.sqrt(d2);
-          const push = radius - d;
+          mag = radius - d;
           du /= d; dv /= d;
-          pos.x += (s.ux * du + s.nx * dv) * push;
-          pos.z += (s.uz * du + s.nz * dv) * push;
+          dx = (s.ux * du + s.nx * dv) * mag;
+          dz = (s.uz * du + s.nz * dv) * mag;
         } else {
           // centre is inside the box: escape along the shallower axis
           const penU = s.halfLen + radius - Math.abs(u);
           const penV = s.halfT + radius - Math.abs(v);
           if (penV <= penU) {
             const sign = v >= 0 ? 1 : -1;
-            pos.x += s.nx * sign * penV;
-            pos.z += s.nz * sign * penV;
+            dx = s.nx * sign * penV;
+            dz = s.nz * sign * penV;
+            mag = penV;
           } else {
             const sign = u >= 0 ? 1 : -1;
-            pos.x += s.ux * sign * penU;
-            pos.z += s.uz * sign * penU;
+            dx = s.ux * sign * penU;
+            dz = s.uz * sign * penU;
+            mag = penU;
           }
         }
-        moved = blocked = true;
+        if (mag > best) { best = mag; pushX = dx; pushZ = dz; }
       }
-      if (!moved) break;
+
+      if (best === 0) break;
+      pos.x += pushX;
+      pos.z += pushZ;
+      blocked = true;
     }
     return blocked;
   }
@@ -200,6 +237,41 @@ export class CollisionWorld {
     return this.terrainGrid.get(this._cellKey(Math.floor(x / this.terrainCell), Math.floor(z / this.terrainCell))) || EMPTY;
   }
 
+  /** Indexes one surface into the plan grid used by groundAt(). */
+  _indexSurfaces() {
+    const cs = this.surfaceCell;
+    const MAX_CELLS = 64;
+    for (let i = 0; i < this.surfaces.length; i++) {
+      const s = this.surfaces[i];
+      if (!Number.isFinite(s.minX) || !Number.isFinite(s.minZ)
+          || !Number.isFinite(s.maxX) || !Number.isFinite(s.maxZ)) {
+        this.bigSurfaces.push(i);
+        continue;
+      }
+      const x0 = Math.floor(s.minX / cs), x1 = Math.floor(s.maxX / cs);
+      const z0 = Math.floor(s.minZ / cs), z1 = Math.floor(s.maxZ / cs);
+      if ((x1 - x0 + 1) * (z1 - z0 + 1) > MAX_CELLS) {
+        this.bigSurfaces.push(i);
+        continue;
+      }
+      for (let cx = x0; cx <= x1; cx++) {
+        for (let cz = z0; cz <= z1; cz++) {
+          const k = this._cellKey(cx, cz);
+          let list = this.surfaceGrid.get(k);
+          if (!list) this.surfaceGrid.set(k, (list = []));
+          list.push(i);
+        }
+      }
+    }
+  }
+
+  /** Surfaces whose rectangle may contain (x,z): one cell's worth, plus the big ones. */
+  _surfacesNear(x, z) {
+    const list = this.surfaceGrid.get(
+      this._cellKey(Math.floor(x / this.surfaceCell), Math.floor(z / this.surfaceCell)));
+    return list || EMPTY;
+  }
+
   /**
    * Highest walkable ground at (x,z) that is no more than `maxStep` above `fromY` and no more
    * than `maxDrop` below it — from slabs and treads (one height each) and from terrain
@@ -208,7 +280,18 @@ export class CollisionWorld {
    */
   groundAt(x, z, fromY, maxStep = 0.45, maxDrop = 3.0) {
     let best = null;
-    for (const s of this.surfaces) {
+    const near = this._surfacesNear(x, z);
+    for (let i = 0; i < near.length; i++) {
+      const s = this.surfaces[near[i]];
+      if (x < s.minX || x > s.maxX || z < s.minZ || z > s.maxZ) continue;
+      if (s.y > fromY + maxStep) continue;
+      if (s.y < fromY - maxDrop) continue;
+      if (s.poly && !pointInPolygon(s.poly, x, z)) continue;
+      if (s.holes && insideHole(s, x, z)) continue;
+      if (best === null || s.y > best) best = s.y;
+    }
+    for (let i = 0; i < this.bigSurfaces.length; i++) {
+      const s = this.surfaces[this.bigSurfaces[i]];
       if (x < s.minX || x > s.maxX || z < s.minZ || z > s.maxZ) continue;
       if (s.y > fromY + maxStep) continue;
       if (s.y < fromY - maxDrop) continue;
@@ -218,9 +301,9 @@ export class CollisionWorld {
     }
 
     // sloped ground: height varies across the triangle, so interpolate
-    const near = this._terrainNear(x, z);
-    for (let i = 0; i < near.length; i++) {
-      const h = triangleHeightAt(this.terrain[near[i]], x, z);
+    const tNear = this._terrainNear(x, z);
+    for (let i = 0; i < tNear.length; i++) {
+      const h = triangleHeightAt(this.terrain[tNear[i]], x, z);
       if (h === null) continue;
       if (h > fromY + maxStep) continue;
       if (h < fromY - maxDrop) continue;
@@ -245,6 +328,97 @@ export class CollisionWorld {
 }
 
 const EMPTY = [];
+
+/**
+ * Collapses the two faces of one wall into a single barrier.
+ *
+ * A face-derived export emits one barrier per vertical face, so a 0.3 m wall is two boxes 0.3 m
+ * apart with a 0.2 m slot between them — narrower than the 0.40 m a 0.20 m capsule needs. The
+ * player can be pushed into that slot and cannot walk out. Two runs are treated as one wall when
+ * they are parallel within 5 degrees, face each other across 4-45 cm, share a height range within
+ * 5 cm and overlap along their own length; the kept barrier's thickness covers both faces and it
+ * is centred between them, so nothing the player can see changes.
+ *
+ * Returns `{ segments, pairs }` — the merged list and how many pairs found, which the export report
+ * and the debug HUD can quote.
+ */
+function collapseFacingPairs(segments) {
+  const list = [];
+  for (const s of segments || []) {
+    if (s.solid === false) continue;
+    const dx = s.x2 - s.x1, dz = s.z2 - s.z1;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-4) continue;
+    let ux = dx / len, uz = dz / len;
+    // canonical direction, so the two faces of one wall read as parallel rather than antiparallel
+    if (ux < 0 || (ux === 0 && uz < 0)) { ux = -ux; uz = -uz; }
+    list.push({
+      s, cx: (s.x1 + s.x2) / 2, cz: (s.z1 + s.z2) / 2, ux, uz,
+      nx: -uz, nz: ux, half: len / 2,
+      t: Math.max(s.thickness ?? 0.1, 0.02),
+      y0: s.y0 ?? -1e9, y1: s.y1 ?? 1e9,
+    });
+  }
+
+  const CELL = 2;
+  const grid = new Map();
+  const key = (cx, cz) => (cx * 73856093) ^ (cz * 19349663);
+  list.forEach((r, i) => {
+    const cx0 = Math.floor(r.cx / CELL), cz0 = Math.floor(r.cz / CELL);
+    for (let cx = cx0 - 1; cx <= cx0 + 1; cx++) {
+      for (let cz = cz0 - 1; cz <= cz0 + 1; cz++) {
+        const k = key(cx, cz);
+        let bucket = grid.get(k);
+        if (!bucket) grid.set(k, (bucket = []));
+        bucket.push(i);
+      }
+    }
+  });
+
+  const taken = new Uint8Array(list.length);
+  const out = [];
+  let pairs = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (taken[i]) {
+      continue;
+    }
+    const a = list[i];
+    const near = grid.get(key(Math.floor(a.cx / CELL), Math.floor(a.cz / CELL))) || EMPTY;
+    let match = -1;
+    for (let n = 0; n < near.length; n++) {
+      const j = near[n];
+      if (j <= i || taken[j]) continue;
+      const b = list[j];
+      if (Math.abs(a.ux * b.ux + a.uz * b.uz) < Math.cos(Math.PI / 36)) continue;   // > 5 deg off
+      if (Math.abs(a.y0 - b.y0) > 0.05 || Math.abs(a.y1 - b.y1) > 0.05) continue;
+      const dx = b.cx - a.cx, dz = b.cz - a.cz;
+      const across = dx * a.nx + dz * a.nz;
+      const gap = Math.abs(across);
+      if (gap < 0.04 || gap > 0.45) continue;
+      const along = dx * a.ux + dz * a.uz;
+      if (Math.abs(along) >= a.half + b.half - 0.05) continue;   // must overlap along the run
+      match = j;
+      break;
+    }
+    if (match < 0) { out.push(a.s); continue; }
+
+    const b = list[match];
+    taken[i] = taken[match] = 1;
+    pairs++;
+    const across = (b.cx - a.cx) * a.nx + (b.cz - a.cz) * a.nz;
+    const gap = Math.abs(across), sgn = across >= 0 ? 1 : -1;
+    const merged = {
+      x1: a.s.x1 + a.nx * sgn * gap / 2, z1: a.s.z1 + a.nz * sgn * gap / 2,
+      x2: a.s.x2 + a.nx * sgn * gap / 2, z2: a.s.z2 + a.nz * sgn * gap / 2,
+      thickness: gap + a.t, y0: a.s.y0, y1: a.s.y1, solid: true,
+    };
+    // keep the classification fields the debug overlay reads
+    if (a.s.sourceId !== undefined) merged.sourceId = a.s.sourceId;
+    if (a.s.cls !== undefined) merged.cls = a.s.cls;
+    out.push(merged);
+  }
+  return { segments: out, pairs };
+}
 
 /** Point in a flat [x,z,x,z,...] polygon, by crossing number. */
 function pointInPolygon(p, x, z) {

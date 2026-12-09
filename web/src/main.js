@@ -205,6 +205,128 @@ app.rig.add(app.camera);
 app.camera.position.set(0, 1.6, 0);
 app.scene.add(app.rig);
 
+// ---------------------------------------------------------------- on-device readout
+// You cannot profile a headset from the desktop: the same scene costs a few milliseconds on a
+// desktop GPU and can miss 72 Hz on a mobile one, and the HUD is DOM — invisible inside a
+// session. This draws frame time, draw calls and triangles onto a panel carried by the camera, so
+// the numbers are read where the problem is felt. Off by default; ?perf turns it on, P on the
+// desktop, and the left thumbstick click in VR.
+const BUILD = '2026-12-08b cull';
+const perf = {
+  on: new URLSearchParams(location.search).has('perf'),
+  panel: null,
+  ctx: null,
+  frames: [],
+  last: 0,
+  t: 0,
+  stickLatch: false,
+};
+
+function buildPerfPanel() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 200;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.5, 0.156),
+    new THREE.MeshBasicMaterial({
+      map: texture, transparent: true, depthTest: false, depthWrite: false,
+      toneMapped: false, side: THREE.DoubleSide,
+    })
+  );
+  mesh.position.set(0, -0.17, -0.5);
+  mesh.renderOrder = 10000;
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  app.camera.add(mesh);
+  perf.panel = mesh;
+  perf.texture = texture;
+  perf.ctx = canvas.getContext('2d');
+  return mesh;
+}
+
+function togglePerf(force = null) {
+  if (!perf.panel) buildPerfPanel();
+  perf.on = force === null ? !perf.on : !!force;
+  perf.panel.visible = perf.on;
+  if (perf.on) drawPerf();
+}
+
+function drawPerf() {
+  if (!perf.on || !perf.ctx) return;
+  const c = perf.ctx;
+  const stats = perf.frames;
+  let ms = 0;
+  if (stats.length) ms = stats.reduce((a, b) => a + b, 0) / stats.length;
+  const fps = ms > 0 ? 1000 / ms : 0;
+  const info = renderer.info.render;
+  const w = app.world || { segments: [], surfaces: [] };
+  c.clearRect(0, 0, 640, 200);
+  c.fillStyle = 'rgba(8, 12, 16, 0.82)';
+  c.fillRect(0, 0, 640, 200);
+  c.font = 'bold 34px monospace';
+  c.fillStyle = ms > 16 ? '#ff8a5c' : ms > 12 ? '#ffd166' : '#7ef2a2';
+  c.fillText(`${ms.toFixed(1)} ms  ${fps.toFixed(0)} fps`, 14, 42);
+  c.font = '28px monospace';
+  c.fillStyle = '#dbe6f2';
+  c.fillText(`${info.calls} draws   ${(info.triangles / 1e6).toFixed(2)}M tris`, 14, 86);
+  c.fillText(`colliders ${w.segments.length.toLocaleString()}  floors ${w.surfaces.length.toLocaleString()}`, 14, 126);
+  c.fillStyle = '#8ea3b8';
+  c.font = '22px monospace';
+  const scale = renderer.xr.getFramebufferScaleFactor ? renderer.xr.getFramebufferScaleFactor() : 1;
+  c.fillText(`${BUILD}  scale ${scale.toFixed(2)}  cull ${cull.on ? cull.maxDist + 'm/' + cull.minScreen : 'off'}  ${app.collidersVisible ? 'COLLIDERS' : ''}`, 14, 168);
+  perf.texture.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- detail budget
+// A model drawn part by part is small unique geometry repeated thousands of times: Winterfell is
+// 93k unique triangles that arrive as 10.5 M. Since the geometry is what costs, and a vertex is
+// not worth drawing when it lands on a couple of pixels, chunks are dropped by how much of the
+// screen they can possibly cover — a 1 m part is gone past 250 m, a tower is not — plus a hard
+// distance for the far side of a 600 m site. Measured on the worst view (looking across the whole
+// castle): 8.2 M triangles and 1,708 draws down to 2.9 M / 500.
+//   ?cull=0 disables it, ?cull=<metres> sets the distance, ?detail=<ratio> the size cutoff.
+const cull = {
+  on: true,
+  maxDist: 150,
+  minScreen: 0.006,      // chunk radius / distance: below this the chunk is pixels, not structure
+  chunks: [],
+};
+{
+  const p = new URLSearchParams(location.search);
+  if (p.get('cull') === '0') cull.on = false;
+  const d = parseFloat(p.get('cull'));
+  if (Number.isFinite(d) && d > 10) cull.maxDist = d;
+  const s = parseFloat(p.get('detail'));
+  if (Number.isFinite(s) && s > 0) cull.minScreen = s;
+}
+
+function indexDetailChunks(root) {
+  cull.chunks.length = 0;
+  root.traverse((o) => {
+    if (!o.isMesh || !o.geometry) return;
+    if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+    const s = o.geometry.boundingSphere;
+    if (!s || !Number.isFinite(s.radius)) return;
+    // merged chunks are baked in world space (identity matrix), so the geometry sphere is world space
+    cull.chunks.push({ mesh: o, x: s.center.x, y: s.center.y, z: s.center.z, r: s.radius });
+  });
+}
+
+function applyDetailBudget() {
+  if (!cull.on || !cull.chunks.length) return;
+  const cam = headWorld();
+  for (let i = 0; i < cull.chunks.length; i++) {
+    const c = cull.chunks[i];
+    const dx = c.x - cam.x, dy = c.y - cam.y, dz = c.z - cam.z;
+    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const near = dist - c.r;
+    const keep = near <= cull.maxDist && (near <= 0.5 || c.r / near >= cull.minScreen);
+    c.mesh.visible = keep;
+  }
+}
+
 // ---------------------------------------------------------------- environment
 // Without an environment map, metallic and smooth materials have nothing to reflect and render
 // black. A tiny procedural sky (gradient dome + one bright panel) gives IBL for free: no asset,
@@ -257,6 +379,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyF') toggleFly();
   if (e.code === 'KeyR') respawn();
   if (e.code === 'KeyC') toggleColliders();
+  if (e.code === 'KeyP') togglePerf();
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
 
@@ -366,11 +489,34 @@ function toggleFly() {
  * barrier with a hole in it, is obvious once the boxes are drawn over the model.
  */
 function toggleColliders(force = null) {
-  if (!app.colliderView) return;
+  const view = ensureColliderView();
+  if (!view) return;
   const next = force === null ? !app.collidersVisible : !!force;
   app.collidersVisible = next;
-  app.colliderView.visible = next;
+  view.visible = next;
   flash(next ? 'COLLIDERS ON (C)' : 'COLLIDERS OFF');
+}
+
+/**
+ * The collider overlay is built the first time it is asked for, not at load. It turns every
+ * segment, floor polygon and terrain triangle back into geometry — on a part-by-part export that
+ * is 88,000 boxes and 99,000 floor polygons, i.e. seconds of work and megabytes of GPU buffers
+ * for a view most walks never open.
+ */
+function ensureColliderView() {
+  if (app.colliderView || !app.manifest) return app.colliderView;
+  // Draw what the engine uses — the collapsed barriers — not the raw manifest: after the wall-pair
+  // collapse the raw list still contains the twin faces nobody collides with any more, and an
+  // overlay that shows those reads as "the fix did nothing".
+  const segments = (app.world && app.world.collapsedSegments) || app.manifest.segments;
+  app.colliderView = buildColliderView(segments, {
+    surfaces: app.manifest.surfaces,
+    terrain: app.manifest.terrain,
+    openings: app.manifest.openings_applied,
+  });
+  app.colliderView.visible = false;
+  app.scene.add(app.colliderView);
+  return app.colliderView;
 }
 
 function respawn(opts = {}) {
@@ -517,7 +663,26 @@ function readThumbsticks(sources = renderer.xr.getSession()?.inputSources ?? [])
 // ---------------------------------------------------------------- loop
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const raw = clock.getDelta();
+  const dt = Math.min(raw, 0.05);
+
+  // on-device readout: the delta the loop actually got, watched by the panel below
+  if (perf.on) {
+    perf.frames.push(raw * 1000);
+    if (perf.frames.length > 30) perf.frames.shift();
+    if (performance.now() - perf.last > 250) { perf.last = performance.now(); drawPerf(); }
+  }
+
+  // left thumbstick click toggles the readout; a click that stays down is one toggle
+  if (renderer.xr.isPresenting) {
+    const session = renderer.xr.getSession();
+    let clicked = false;
+    for (const src of session?.inputSources ?? []) {
+      if (src.handedness === 'left' && src.gamepad?.buttons?.[3]?.pressed) clicked = true;
+    }
+    if (clicked && !perf.stickLatch) togglePerf();
+    perf.stickLatch = clicked;
+  }
 
   // the head pose only exists inside an XR frame, so the first frame after starting is the
   // earliest the rig can be lined up under the player
@@ -540,6 +705,7 @@ renderer.setAnimationLoop(() => {
     app.camera.position.y = 1.6;
   }
   app.stats.frames++;
+  applyDetailBudget();
   renderer.render(app.scene, app.camera);
   updateHud();
 });
@@ -573,16 +739,9 @@ async function load() {
   }
   app.world = new CollisionWorld(manifest.segments, manifest.surfaces, manifest.terrain);
 
-  // the collision world, drawable on demand; ?colliders turns it on at load, which is what makes
-  // a screenshot of a suspect railing reproducible
-  app.colliderView = buildColliderView(manifest.segments, {
-    surfaces: manifest.surfaces,
-    terrain: manifest.terrain,
-    openings: manifest.openings_applied,
-  });
-  app.colliderView.visible = false;
-  app.scene.add(app.colliderView);
-  if (new URLSearchParams(location.search).has('colliders')) toggleColliders(true);
+  // the collision world, drawable on demand via toggleColliders(); ?colliders opens the walk
+  // with it already on, which is what makes a screenshot of a suspect railing reproducible
+  app.colliderParam = new URLSearchParams(location.search).has('colliders');
 
   // Baked light supersedes the analytic ambient fill: the vertex colours already carry sky
   // visibility and one bounce, so leaving the hemisphere at full strength would light the room
@@ -612,6 +771,19 @@ async function load() {
       tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
       const m = o.material;
       if (m) {
+        // A material carrying transmission > 0 makes three.js render the entire scene a second time
+        // into a refraction target before drawing the frame. Winterfell ships exactly one
+        // ("Concrete_Masonry_Unit", transmission 1, roughness 0.02, two-thirds of the castle's
+        // walls): the same view drew 3,414 calls and 16.4 M triangles with it, 1,708 and 8.2 M
+        // without. Glass in these models is ordinary alpha, not refraction, so strip it.
+        if (m.transmission) {
+          m.transmission = 0;
+          if (!m.transparent) {
+            m.transparent = true;
+            m.opacity = Math.min(m.opacity ?? 1, 0.55);
+          }
+          m.needsUpdate = true;
+        }
         // Spike preview: the vertex colour carries the whole baked irradiance, so the surface must
         // not be lit a second time by the renderer's lights. Unlit material, no tone mapping —
         // the bake already carries a display curve.
@@ -637,6 +809,7 @@ async function load() {
   });
   app.stats.tris = Math.round(tris);
   app.scene.add(model);
+  indexDetailChunks(model);
 
   // fit the single shadow map to the model, then freeze it
   const box = new THREE.Box3().setFromObject(model);
@@ -664,6 +837,8 @@ async function load() {
   respawn({ silent: true });
   document.getElementById('loading').classList.add('gone');
   renderer.shadowMap.needsUpdate = true;
+  if (app.colliderParam) toggleColliders(true);
+  if (perf.on) togglePerf(true);
   app.ready = true;
   window.__vr = debugApi();
 }
@@ -691,6 +866,9 @@ function debugApi() {
     groundAt: (x, z) => app.world.groundAt(x, z, app.floorY),
     get blocked() { return app.stats.blocked; },
     toggleColliders,
+    togglePerf,
+    get build() { return BUILD; },
+    get perfOn() { return perf.on; },
     get collidersVisible() { return app.collidersVisible; },
     get colliderCount() { return app.colliderView ? app.colliderView.userData.count : 0; },
 
