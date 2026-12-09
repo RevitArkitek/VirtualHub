@@ -1,8 +1,8 @@
 <#
-  Builds the three release packages from a built tree.
+  Builds the release packages from a built tree.
 
-    .\tools\package-release.ps1 -Version v0.1.0                 # server + IngeTrazo
-    .\tools\package-release.ps1 -Version v0.1.0 -WithRevit      # + the Revit add-in (needs dist\)
+    .\tools\package-release.ps1 -Version v0.1.1                 # server + IngeTrazo
+    .\tools\package-release.ps1 -Version v0.1.1 -WithRevit      # + the Revit add-in (needs dist\)
 
   Each package is a folder and a zip in release\<version>\:
 
@@ -12,13 +12,18 @@
 
   The Revit package needs a locally compiled add-in (plugins/revit/build.ps1), because Autodesk's
   assemblies cannot be redistributed and therefore cannot be compiled on a hosted CI runner.
+
+  One Revit year per run. To ship 2025 and 2026, build that year's add-in and run this with
+  -WithRevit; then build the next year and run again with -WithRevit -SkipServerPublish
+  -KeepExisting, which keeps the first year's zip and re-checksums all of them.
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)][string]$Version,
   [string]$RevitYear = "2025",
   [switch]$WithRevit,
-  [switch]$SkipServerPublish
+  [switch]$SkipServerPublish,
+  [switch]$KeepExisting
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,7 +33,7 @@ $stage = Join-Path $out "stage"
 $web = Join-Path $root "web"
 $shipped = Join-Path $root "tools/release"
 
-if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+if ((Test-Path $out) -and -not $KeepExisting) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 # ---- the server ------------------------------------------------------------------
@@ -73,7 +78,7 @@ Start it:
 The headset over Wi-Fi uses https://<this-pc>:8766/ once (accept the certificate).
 Models live in %LOCALAPPDATA%\VRHub\library; exporting from either plugin adds or replaces one.
 
-Docs: https://github.com/<you>/VirtualHub/blob/main/docs/headset.md
+Docs: https://github.com/RevitArkitek/VirtualHub/blob/main/docs/headset.md
 "@
 
 # ---- 2. IngeTrazo plugin ---------------------------------------------------------
@@ -95,9 +100,9 @@ Restart IngeTrazo and look under Extensions > Export to VR. The installer copies
 %APPDATA%\ingetrazo\plugins and the shared web app to %APPDATA%\ingetrazo\ingetrazo_vr_www.
 
 Exports publish to %LOCALAPPDATA%\VRHub\library and appear on the same homepage the Revit plugin
-uses. IngeTrazo 0.3.x is the tested host.
+uses. IngeTrazo's plugin API is 0.x; this build handles the 0.3.x install and current 0.6.x builds.
 
-Docs: https://github.com/<you>/VirtualHub/blob/main/docs/ingetrazo.md
+Docs: https://github.com/RevitArkitek/VirtualHub/blob/main/docs/ingetrazo.md
 "@
 
 # ---- 3. Revit add-in -------------------------------------------------------------
@@ -131,7 +136,7 @@ Exports appear on the model library, which either plugin can serve:
     http://localhost:8765/     this PC
     https://<this-pc>:8766/    headset over Wi-Fi (accept the certificate once)
 
-Docs: https://github.com/<you>/VirtualHub/blob/main/docs/revit.md
+Docs: https://github.com/RevitArkitek/VirtualHub/blob/main/docs/revit.md
 "@
 } else {
   Write-Warning "no -WithRevit: the Revit package was not built (run plugins/revit/build.ps1 first)"
@@ -139,9 +144,14 @@ Docs: https://github.com/<you>/VirtualHub/blob/main/docs/revit.md
 
 # ---- zips ------------------------------------------------------------------------
 Write-Host "==> zipping" -ForegroundColor Cyan
+# Entry names use forward slashes (the separator the ZIP spec asks for) and the 48 MB server exe
+# is streamed rather than buffered, which is why this is ZipFile and not Compress-Archive.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 Get-ChildItem $stage -Directory | ForEach-Object {
   $zip = Join-Path $out "$($_.Name).zip"
-  Compress-Archive -Path $_.FullName -DestinationPath $zip -Force
+  if (Test-Path $zip) { Remove-Item $zip -Force }
+  [System.IO.Compression.ZipFile]::CreateFromDirectory($_.FullName, $zip,
+    [System.IO.Compression.CompressionLevel]::Optimal, $true)
   $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
   Write-Host ("    {0,-44} {1,6} MB" -f (Split-Path $zip -Leaf), $mb) -ForegroundColor Green
 }

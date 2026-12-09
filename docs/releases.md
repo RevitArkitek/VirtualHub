@@ -5,13 +5,16 @@ asset — and for a project with a proprietary SDK in the loop, which assets exi
 
 ```powershell
 .\plugins\revit\build.ps1 -NoInstall          # the add-in (needs Revit installed)
-.\tools\package-release.ps1 -Version v0.1.0 -WithRevit
+.\tools\package-release.ps1 -Version v0.1.1 -WithRevit
 ```
 
-That writes `release\v0.1.0\` with the zips and `SHA256SUMS.txt`. Attach the zips and the checksum
-file to the release. CI builds the first two on every tag; the Revit one is attached by hand.
+That writes `release\v0.1.1\` with the zips and `SHA256SUMS.txt`. Create the release from
+`docs/release-notes/v0.1.1.md`, then attach the zips and the checksum file to it. The release
+workflow builds the server and IngeTrazo packages on every tag; it leaves an existing release alone
+(so hand-built assets are never replaced) and otherwise opens a draft, because a hosted runner
+cannot build the Revit packages.
 
-## The three assets
+## The assets
 
 | Asset | Size | Contains | For |
 |---|---|---|---|
@@ -24,7 +27,16 @@ unzipping anywhere — nothing is pre-wired to a path on the build machine.
 
 **One Revit package per Revit year.** The add-in is compiled against a specific `RevitAPI.dll`
 (`-RevitYear 2025` / `2026`); a 2025 build will not load in Revit 2026. Publish
-`virtualhub-revit-2025-…` and, when you have built against it, `virtualhub-revit-2026-…`.
+`virtualhub-revit-2025-…` and, when you have built against it, `virtualhub-revit-2026-…`. To ship
+both from one version, build and package each year in turn; the second run keeps the first year's
+zip and re-checksums everything:
+
+```powershell
+.\plugins\revit\build.ps1 -RevitYear 2025 -NoInstall
+.\tools\package-release.ps1 -Version v0.1.1 -WithRevit -RevitYear 2025
+.\plugins\revit\build.ps1 -RevitYear 2026 -NoInstall
+.\tools\package-release.ps1 -Version v0.1.1 -WithRevit -RevitYear 2026 -SkipServerPublish -KeepExisting
+```
 
 The IngeTrazo package is small because the server is not in it: that plugin runs its own embedded
 Python server, which is why IngeTrazo users need no .NET at all.
@@ -44,14 +56,15 @@ Python server, which is why IngeTrazo users need no .NET at all.
 ## Verifying a package
 
 ```powershell
-Get-FileHash .\virtualhub-revit-2025-v0.1.0.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
+Get-FileHash .\virtualhub-revit-2025-v0.1.1.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
 ```
 
-Then unzip and run its `install.ps1` (or `start-library.ps1`) from the unzipped folder. The release
-workflow's packages are built by the same script you run locally, so what you test is what ships.
+Then unzip and run its `install.ps1` (or `start-library.ps1`) from the unzipped folder. The zips
+you test are the ones attached to the release, and `SHA256SUMS.txt` covers every asset in it.
 
 ## Version numbers
 
-Tags are the version. `v0.1.0` is the first public tag; the library layout and the ports are the
-stable parts, the IngeTrazo plugin API target is not (IngeTrazo is 0.x). When the plugin's
-compatibility changes, say which IngeTrazo version it was tested against in the release notes.
+Tags are the version. `v0.1.0` was the first public tag and `v0.1.1` is the second; the library
+layout and the ports are the stable parts, the IngeTrazo plugin API target is not (IngeTrazo is
+0.x). When the plugin's compatibility changes, say which IngeTrazo version it was tested against in
+the release notes.

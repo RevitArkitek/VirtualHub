@@ -53,7 +53,7 @@ body:
     attributes:
       label: Versions
       description: OS, CAD app and version, headset, and the VirtualHub commit or release.
-      placeholder: Windows 11, Revit 2025.5, Quest 3, v0.1.0
+      placeholder: Windows 11, Revit 2025.5, Quest 3, v0.1.1
 
   - type: checkboxes
     id: tried

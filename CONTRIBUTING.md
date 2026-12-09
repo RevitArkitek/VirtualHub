@@ -12,7 +12,7 @@ the parts that can be checked without owning the CAD software.
 | Node.js 20+ | collision tests, glTF validation | |
 | Python 3.10+ | IngeTrazo plugin and its tests | the plugin itself has no third-party dependencies |
 | Revit 2025/2026 | building and running the Revit add-in | Autodesk's DLLs cannot be shipped or downloaded here |
-| IngeTrazo 0.3.x | running a real IngeTrazo export | the plugin talks to its host API, which is still 0.x |
+| IngeTrazo 0.6.x | running a real IngeTrazo export | the plugin also handles the older 0.3.x API; both are 0.x and unstable |
 
 You can develop and test everything except the two plugins' UI without either CAD application.
 

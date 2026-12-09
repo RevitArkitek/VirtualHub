@@ -5,7 +5,7 @@ name: release
 # attached by hand:
 #
 #   .\plugins\revit\build.ps1 -NoInstall
-#   .\tools\package-release.ps1 -Version v0.1.0 -WithRevit
+#   .\tools\package-release.ps1 -Version v0.1.1 -WithRevit
 
 on:
   push:
@@ -48,6 +48,22 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # A release assembled by hand already carries the Revit packages, which a hosted runner
+          # cannot build. Leave it alone rather than replacing assets a person uploaded and
+          # leaving SHA256SUMS.txt describing different files.
+          gh release view "$env:VERSION" --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $env:VERSION already exists; keeping its assets"
+            exit 0
+          }
+
           $files = @(Get-ChildItem "release/$env:VERSION/*.zip") +
                    @(Get-Item "release/$env:VERSION/SHA256SUMS.txt")
-          gh release create "$env:VERSION" $files.FullName --generate-notes --title "$env:VERSION"
+          $notes = "docs/release-notes/$env:VERSION.md"
+          # Draft, because this runner cannot build the Revit packages: a person attaches those
+          # (and the checksum covering all four) before publishing.
+          if (Test-Path $notes) {
+            gh release create "$env:VERSION" $files.FullName --draft --title "VirtualHub $env:VERSION" --notes-file $notes
+          } else {
+            gh release create "$env:VERSION" $files.FullName --draft --title "VirtualHub $env:VERSION" --generate-notes
+          }
